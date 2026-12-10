@@ -2,28 +2,75 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this file,
 # You can obtain one at http://mozilla.org/MPL/2.0/.
 
-import argparse
+"""Builds Omaha and packages the files that installers.gni needs.
+
+The result is an archive called BraveUpdate-<version>.zip. It is written to the
+current directory, or to --output_dir if given. Its contents are meant to be
+passed to the templates in installers.gni as prebuilt_dir. Apps can then make
+their installers without building Omaha from source.
+"""
+
+from argparse import ArgumentParser
+from os import makedirs
+from os.path import abspath, dirname, join
+from re import search
+from shutil import copyfile, make_archive, rmtree, which
+from subprocess import check_call
+from tempfile import mkdtemp
+
 import os
-import os.path
-import shutil
-import subprocess as sp
+import re
+import subprocess
 import sys
 
+_OMAHA_DIR = dirname(abspath(__file__))
 
-def build(omaha_dir, standalone_installers_dir, debug):
-  # move to omaha/omaha and start build.
-  os.chdir(os.path.join(omaha_dir, 'omaha'))
 
-  # set signing environment variables
+def main():
+  args = _parse_args()
+  staging_dir = mkdtemp()
+  try:
+    standalone_dir = _create_empty_standalone_dir(staging_dir)
+    _build(standalone_dir)
+    archive_dir = join(staging_dir, 'archive')
+    makedirs(archive_dir)
+    _copy_files_to_archive_dir(archive_dir)
+    _build_certificate_tag(join(archive_dir, 'certificate_tag.exe'))
+    archive_name = 'BraveUpdate-%s' % _read_omaha_version()
+    base_name = join(args.output_dir, archive_name)
+    result = make_archive(base_name, 'zip', archive_dir)
+  finally:
+    rmtree(staging_dir)
+  print(result)
+  return 0
+
+
+def _parse_args():
+  parser = ArgumentParser(description=__doc__.splitlines()[0])
+  parser.add_argument(
+      '--output_dir', default='.', help='where to write the archive'
+  )
+  return parser.parse_args()
+
+
+def _create_empty_standalone_dir(parent_dir):
+  # Makes Omaha's build skip offline installers; they are made in a separate
+  # step, by installers.gni.
+  result = join(parent_dir, 'standalone')
+  makedirs(join(result, 'manifests'))
+  open(join(result, 'standalone_installers.txt'), 'w').close()
+  return result
+
+
+def _build(standalone_installers_dir):
   key_pfx_path = os.environ.get('KEY_PFX_PATH', '')
-  key_cer_path = os.environ.get('KEY_CER_PATH', '')
   authenticode_password = os.environ.get('AUTHENTICODE_PASSWORD', '')
   authenticode_hash = os.environ.get('AUTHENTICODE_HASH', '')
 
-  mode = 'opt-win'
-  if debug:
-    mode = 'dbg-win'
-  command = ['hammer.bat', 'MODE=' + mode, '--all', '--standalone_installers_dir=' + standalone_installers_dir]
+  command = [
+      join(_OMAHA_DIR, 'omaha', 'hammer.bat'), 'MODE=opt-win', '--all',
+      '--standalone_installers_dir=' + standalone_installers_dir
+  ]
   if key_pfx_path:
     command.append('--authenticode_file=' + key_pfx_path)
     command.append('--sha2_authenticode_file=' + key_pfx_path)
@@ -36,192 +83,62 @@ def build(omaha_dir, standalone_installers_dir, debug):
     # Our certs identified by hash are always in the machine store:
     command.append('--use_authenticode_machine_store')
 
-  # depot_tools sets this variable. It prevents Windows from finding hammer.bat
-  # in the current directory.
-  os.environ.pop('NoDefaultCurrentDirectoryInExePath', None)
-
   # Pick signtool.exe from PATH. This in particular ensures that we use the same
   # signtool as Chromium, which is 64 bit and thus has access to the same certs.
   env = dict(os.environ)
-  signtool_path = shutil.which('signtool.exe')
+  signtool_path = which('signtool.exe')
   assert signtool_path, 'signtool.exe is expected to be on PATH'
-  env['OMAHA_SIGNTOOL_SDK_DIR'] = os.path.dirname(signtool_path)
+  env['OMAHA_SIGNTOOL_SDK_DIR'] = dirname(signtool_path)
 
-  sp.check_call(command, stderr=sp.STDOUT, env=env)
-
-def copy_untagged_installers(args, omaha_dir):
-  omaha_out_dir = get_omaha_out_dir(omaha_dir, args.debug)
-
-  source_untagged_installer = os.path.join(omaha_out_dir, 'Test_Installers', 'UNOFFICIAL_' + args.untagged_installer_exe[0])
-  target_untagged_installer_file = args.untagged_installer_exe[0]
-  if args.debug:
-    target_untagged_installer_file = 'Debug' + target_untagged_installer_file
-  target_untagged_installer = os.path.join(args.root_out_dir[0], target_untagged_installer_file)
-
-  shutil.copyfile(source_untagged_installer, target_untagged_installer)
-
-  source_untagged_stub_installer = os.path.join(omaha_out_dir, 'staging', 'BraveUpdateSetup.exe')
-  target_untagged_stub_installer_file = args.stub_untagged_exe[0]
-  if args.debug:
-    target_untagged_stub_installer_file = 'Debug' + target_untagged_stub_installer_file
-  target_untagged_stub_installer = os.path.join(args.root_out_dir[0], target_untagged_stub_installer_file)
-
-  shutil.copyfile(source_untagged_stub_installer, target_untagged_stub_installer)
-
-def get_omaha_out_dir(omaha_dir, debug):
-  last_win_dir = 'opt-win'
-  if debug:
-    last_win_dir = 'dbg-win'
-  return os.path.join(omaha_dir, 'omaha', 'scons-out', last_win_dir)
-
-def prepare_untagged_standalone(args, omaha_dir):
-  return prepare_untagged(
-    omaha_dir, 'standalone', args.root_out_dir[0], args.brave_installer_exe[0], args.guid[0],
-    '--do-not-launch-chrome ' + args.install_switch[0], args.brave_full_version[0],
-    [(args.standalone_installer_exe[0], args.brave_installer_exe[0]),
-     (args.untagged_installer_exe[0], args.untagged_installer_exe[0])], args.debug
+  check_call(
+      command,
+      cwd=join(_OMAHA_DIR, 'omaha'),
+      stderr=subprocess.STDOUT,
+      env=env,
   )
 
-def prepare_untagged_silent(args, omaha_dir):
-  return prepare_untagged(
-    omaha_dir, 'silent', args.root_out_dir[0], args.brave_installer_exe[0], args.guid[0],
-    '--do-not-launch-chrome ' + args.install_switch[0], args.brave_full_version[0],
-    [(args.silent_installer_exe[0], args.silent_installer_exe[0])], args.debug
-  )
 
-def prepare_untagged(omaha_dir, name, root_out_dir, brave_installer_exe, app_guid, install_switch, brave_full_version, details, debug):
-  omaha_out_dir = get_omaha_out_dir(omaha_dir, debug)
-  out_dir = os.path.join(omaha_out_dir, 'Brave_Installers', name)
+def _copy_files_to_archive_dir(target_dir):
+  out_dir = join(_OMAHA_DIR, 'omaha', 'scons-out', 'opt-win')
+  obj_dir = join(out_dir, 'obj')
+  files = {
+      'ApplyTag.exe': join(obj_dir, 'tools', 'ApplyTag', 'ApplyTag.exe'),
+      'BraveUpdateSetup.exe': join(out_dir, 'staging', 'BraveUpdateSetup.exe'),
+      'bcj2.exe': join(obj_dir, 'mi_exe_stub', 'x86_encoder', 'bcj2.exe'),
+      'installers.manifest': join(
+          _OMAHA_DIR, 'omaha', 'installers', 'installers.manifest'
+      ),
+      'lzma.exe': join(_OMAHA_DIR, 'third_party', 'lzma', 'files', 'lzma.exe'),
+      'mi_exe_stub.exe': join(obj_dir, 'mi_exe_stub', 'mi_exe_stub.exe'),
+      'OmahaTestCert.pfx': join(
+          _OMAHA_DIR, 'omaha', 'data', 'OmahaTestCert.pfx'
+      ),
+      # The online installer's payload consists of exactly the files that
+      # offline installers need, too.
+      'payload.tar': join(obj_dir, 'installers', 'payload.tar'),
+  }
+  for name, path in files.items():
+    copyfile(path, join(target_dir, name))
 
-  if not os.path.exists(out_dir):
-    os.makedirs(out_dir)
 
-  # prepare manifest file.
-  f = open(os.path.join(omaha_dir, 'manifest_template.gup'),'r')
-  filedata = f.read()
-  f.close()
+def _build_certificate_tag(target):
+  go = 'go'
+  goroot = os.environ.get('GOROOT')
+  if goroot:
+    go = join(goroot, 'bin', 'go.exe')
+  source = join(_OMAHA_DIR, 'common', 'certificate_tag', 'certificate_tag.go')
+  check_call([go, 'build', '-o', target, source])
 
-  newdata = filedata.replace("APP_GUID", app_guid)
-  newdata = newdata.replace("BRAVE_INSTALLER_EXE", brave_installer_exe)
-  newdata = newdata.replace("INSTALL_SWITCH", install_switch)
 
-  target_manifest_dir = os.path.join(out_dir, 'manifests')
-
-  if not os.path.exists(target_manifest_dir):
-    os.mkdir(target_manifest_dir)
-
-  target_manifest_file = app_guid + '.gup'
-  target_manifest_path = os.path.join(target_manifest_dir, target_manifest_file)
-  f = open(target_manifest_path, 'w')
-  f.write(newdata)
-  f.close()
-
-  target_installer_text_path = os.path.join(out_dir, 'standalone_installers.txt')
-
-  # Clear the file:
-  open(target_installer_text_path, 'w').close()
-
-  for file_name, installer_exe in details:
-    brave_installer_path = os.path.join(root_out_dir, brave_installer_exe)
-    brave_installer_path_fixed_name = os.path.join(out_dir, installer_exe)
-    shutil.copyfile(brave_installer_path, brave_installer_path_fixed_name)
-    add_to_standalone_installers_txt(target_installer_text_path, file_name, app_guid, brave_installer_path_fixed_name, brave_full_version)
-
-  return out_dir
-
-def add_to_standalone_installers_txt(target_installer_text_path, file_name, app_guid, installer_exe_path, brave_version):
-  installer_text = "('FILE_NAME', 'FILE_NAME', [('BRAVE_VERSION', 'BRAVE_INSTALLER_EXE', 'APP_GUID')], None, None, None, False, '', '')"
-  installer_text = installer_text.replace("FILE_NAME", os.path.splitext(file_name)[0])
-  installer_text = installer_text.replace("APP_GUID", app_guid)
-  installer_text = installer_text.replace("BRAVE_INSTALLER_EXE", installer_exe_path.replace('\\', '/'))
-  installer_text = installer_text.replace("BRAVE_VERSION", brave_version)
-  f = open(target_installer_text_path,'a+')
-  f.write(installer_text + '\n')
-  f.close()
-
-def tag_standalone(args, omaha_dir):
-  tag_admin = os.environ.get('TAG_ADMIN', 'prefers')
-  tag = 'appguid=APP_GUID&appname=TAG_APP_NAME&needsadmin=TAG_ADMIN&ap=TAG_AP'
-  tag = tag.replace("TAG_ADMIN", tag_admin)
-  tag = tag.replace("APP_GUID", args.guid[0])
-  tag = tag.replace("TAG_APP_NAME", args.tag_app_name[0])
-  tag = tag.replace("TAG_AP", args.tag_ap[0])
-
-  apply_tag(omaha_dir, args.debug, 'Test_Installers/UNOFFICIAL_' + args.standalone_installer_exe[0], args.standalone_installer_exe[0], tag, args.root_out_dir[0])
-
-  if args.tag_installdataindex:
-    # This current implementation doesn't have the install data value. But it
-    # exists on the update server. So we only apply the index to the online
-    # ("stub") installer.
-    tag += '&installdataindex=' + args.tag_installdataindex
-
-  apply_tag(omaha_dir, args.debug, 'staging/BraveUpdateSetup.exe', args.stub_installer_exe[0], tag, args.root_out_dir[0])
-
-def tag_silent(args, omaha_dir):
-  silent_tag = 'appguid=APP_GUID&appname=TAG_APP_NAME&needsadmin=TAG_ADMIN&ap=TAG_AP&silent'
-  silent_tag = silent_tag.replace("TAG_ADMIN", 'False')
-  silent_tag = silent_tag.replace("APP_GUID", args.guid[0])
-  silent_tag = silent_tag.replace("TAG_APP_NAME", args.tag_app_name[0])
-  silent_tag = silent_tag.replace("TAG_AP", args.tag_ap[0])
-
-  apply_tag(omaha_dir, args.debug, 'Test_Installers/UNOFFICIAL_' + args.silent_installer_exe[0], args.silent_installer_exe[0], silent_tag, args.root_out_dir[0])
-
-def apply_tag(omaha_dir, debug, source_installer, target_installer_file, tag, root_out_dir):
-  omaha_out_dir = get_omaha_out_dir(omaha_dir, debug)
-  apply_tag_exe = os.path.join(omaha_out_dir, 'obj', 'tools', 'ApplyTag', 'ApplyTag.exe')
-
-  source_installer_path = os.path.join(omaha_out_dir, *source_installer.split('/'))
-  if debug:
-    target_installer_file = 'Debug' + target_installer_file
-  target_installer_path = os.path.join(root_out_dir, target_installer_file)
-  command = [apply_tag_exe, source_installer_path, target_installer_path, tag]
-  sp.check_call(command, stderr=sp.STDOUT)
-
-def parse_args():
-  parser = argparse.ArgumentParser(description='build omaha installer')
-  parser.add_argument('--root_out_dir',
-                      nargs=1)
-  parser.add_argument('--brave_installer_exe',
-                      nargs=1)
-  parser.add_argument('--stub_installer_exe',
-                      nargs=1)
-  parser.add_argument('--stub_untagged_exe',
-                      nargs=1)
-  parser.add_argument('--standalone_installer_exe',
-                      nargs=1)
-  parser.add_argument('--silent_installer_exe',
-                      nargs=1)
-  parser.add_argument('--untagged_installer_exe',
-                      nargs=1)
-  parser.add_argument('--guid',
-                      nargs=1)
-  parser.add_argument('--install_switch',
-                      nargs=1)
-  parser.add_argument('--tag_ap',
-                      nargs=1)
-  parser.add_argument('--tag_app_name',
-                      nargs=1)
-  parser.add_argument('--brave_full_version',
-                      nargs=1)
-  parser.add_argument('--tag_installdataindex')
-  parser.add_argument('--debug', action='store_true')
-  return parser.parse_args()
-
-def main():
-  args = parse_args()
-  omaha_dir = os.path.join(args.root_out_dir[0], '..', '..', 'brave', 'vendor', 'omaha')
-
-  installer_metadata_dir = prepare_untagged_standalone(args, omaha_dir)
-  build(omaha_dir, installer_metadata_dir, args.debug)
-  tag_standalone(args, omaha_dir)
-
-  installer_metadata_dir = prepare_untagged_silent(args, omaha_dir)
-  build(omaha_dir, installer_metadata_dir, args.debug)
-  tag_silent(args, omaha_dir)
-
-  copy_untagged_installers(args, omaha_dir)
-
-  return 0
+def _read_omaha_version():
+  with open(join(_OMAHA_DIR, 'omaha', 'VERSION')) as f:
+    contents = f.read()
+  parts = []
+  for part in ('major', 'minor', 'build', 'patch'):
+    pattern = r'^version_%s\s*=\s*(\d+)' % part
+    parts.append(search(pattern, contents, re.MULTILINE).group(1))
+  result = '.'.join(parts)
+  return result
 
 
 if __name__ == '__main__':

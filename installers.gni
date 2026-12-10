@@ -1,0 +1,126 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this file,
+# You can obtain one at http://mozilla.org/MPL/2.0/.
+
+# The templates in this file make application installers from prebuilt Omaha
+# binaries. The prebuilt binaries are passed to each template via an argument
+# called `prebuilt_dir`. Its contents are built (and put into an archive) by
+# build_omaha.py.
+#
+# App installers produced with Omaha read a "tag" from their own file. It is a
+# string such as "appguid={...}&appname=...&needsadmin=prefers&ap=..." that
+# says which app to install and how. The tag lives in a part of the installer's
+# signature that is not signed itself. So it can be changed without signing
+# again, and a single signed installer can be distributed with different tags.
+# An installer is therefore first signed, then given an empty tag area by
+# omaha_reserve_tag_area and finally tagged by omaha_tag. This applies to both
+# online and offline installers.
+
+_omaha_dir = get_path_info(".", "abspath")
+
+# Must match what Omaha's ApplyTag expects: the magic, two bytes for the length
+# of the tag and room for the tag.
+_tag_magic = "Gact2.0Omaha"
+_tag_area_size = 12 + 2 + 8192
+
+# omaha_offline_installer(app_installer, app_installer_args) builds an unsigned
+# offline installer: Omaha's installer with app_installer bundled, so nothing
+# needs to be downloaded. Omaha runs app_installer with app_installer_args.
+template("omaha_offline_installer") {
+  action(target_name) {
+    forward_variables_from(invoker,
+                           [
+                             "deps",
+                             "visibility",
+                           ])
+    script = "$_omaha_dir/build_offline_installer.py"
+    inputs = [
+      "$_omaha_dir/manifest_template.gup",
+      "${invoker.prebuilt_dir}/bcj2.exe",
+      "${invoker.prebuilt_dir}/installers.manifest",
+      "${invoker.prebuilt_dir}/lzma.exe",
+      "${invoker.prebuilt_dir}/mi_exe_stub.exe",
+      "${invoker.prebuilt_dir}/payload.tar",
+    ]
+    sources = [ invoker.app_installer ]
+    outputs = [ invoker.output ]
+    args = [
+      rebase_path(invoker.prebuilt_dir, root_build_dir),
+      rebase_path(invoker.app_installer, root_build_dir),
+      invoker.app_guid,
+      invoker.app_version,
+      rebase_path(invoker.output, root_build_dir),
+      "--app_installer_args=${invoker.app_installer_args}",
+    ]
+  }
+}
+
+# Signs an installer with Omaha's test certificate. This is used for unsigned
+# builds because tags can only be put into a signature.
+template("omaha_sign_with_test_cert") {
+  action(target_name) {
+    forward_variables_from(invoker,
+                           [
+                             "deps",
+                             "outputs",
+                             "sources",
+                             "visibility",
+                           ])
+    script = "$_omaha_dir/sign_with_test_cert.py"
+    _certificate = "${invoker.prebuilt_dir}/OmahaTestCert.pfx"
+    inputs = [ _certificate ]
+    args = [
+      rebase_path(_certificate, root_build_dir),
+      rebase_path(sources[0], root_build_dir),
+      rebase_path(outputs[0], root_build_dir),
+    ]
+  }
+}
+
+# Reserves an empty area for a tag in the signature of a signed installer. An
+# existing area is replaced. The area has a fixed size of 8 KB, which limits
+# the length of tags.
+template("omaha_reserve_tag_area") {
+  action(target_name) {
+    forward_variables_from(invoker,
+                           [
+                             "deps",
+                             "outputs",
+                             "sources",
+                             "visibility",
+                           ])
+    script = "//build/gn_run_binary.py"
+    _certificate_tag = "${invoker.prebuilt_dir}/certificate_tag.exe"
+    inputs = [ _certificate_tag ]
+    args = [
+      rebase_path(_certificate_tag, root_build_dir),
+      "-set-superfluous-cert-tag=$_tag_magic",
+      "-padded-length=$_tag_area_size",
+      "-out",
+      rebase_path(outputs[0], root_build_dir),
+      rebase_path(sources[0], root_build_dir),
+    ]
+  }
+}
+
+# Writes `tag` into the area that omaha_reserve_tag_area reserved.
+template("omaha_tag") {
+  action(target_name) {
+    forward_variables_from(invoker,
+                           [
+                             "deps",
+                             "outputs",
+                             "sources",
+                             "visibility",
+                           ])
+    script = "//build/gn_run_binary.py"
+    _apply_tag = "${invoker.prebuilt_dir}/ApplyTag.exe"
+    inputs = [ _apply_tag ]
+    args = [
+      rebase_path(_apply_tag, root_build_dir),
+      rebase_path(sources[0], root_build_dir),
+      rebase_path(outputs[0], root_build_dir),
+      invoker.tag,
+    ]
+  }
+}
