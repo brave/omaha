@@ -19,6 +19,7 @@ from string import Template
 from subprocess import check_call
 from tarfile import TarFile
 from tempfile import TemporaryDirectory
+from xml.sax.saxutils import escape
 
 import ctypes
 import sys
@@ -89,14 +90,19 @@ def _write_offline_manifest(
     installer_sha256 = sha256(f.read()).hexdigest()
   with open(_MANIFEST_TEMPLATE, encoding='utf-8') as f:
     template = Template(f.read())
-  contents = template.substitute(
-      APP_GUID=app_guid,
-      INSTALLER_VERSION=app_version,
-      INSTALLER_NAME=basename(installer_path),
-      INSTALLER_HASH_SHA256=installer_sha256,
-      INSTALLER_SIZE=getsize(installer_path),
-      INSTALLER_ARGS=installer_args,
-  )
+  values = {
+      'APP_GUID': app_guid,
+      'INSTALLER_VERSION': app_version,
+      'INSTALLER_NAME': basename(installer_path),
+      'INSTALLER_HASH_SHA256': installer_sha256,
+      'INSTALLER_SIZE': getsize(installer_path),
+      'INSTALLER_ARGS': installer_args,
+  }
+  # The values go into XML attributes, which are in double quotes.
+  contents = template.substitute({
+      name: escape(str(value), {'"': '&quot;'})
+      for name, value in values.items()
+  })
   with open(dest_path, 'w', encoding='utf-8', newline='\n') as f:
     f.write(contents)
 
